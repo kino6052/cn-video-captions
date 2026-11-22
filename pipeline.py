@@ -316,41 +316,78 @@ def parse_list(text):
         return []
 
 
-def stage_review(rows, reviewer):
+def describe(rows, reviewer, sample_n=48):
+    """What the video is about, from cues spread across the whole file."""
+    step = max(1, len(rows) // sample_n)
+    sample = "\n".join(f"{r['start']:.0f}|{r['text']}" for r in rows[::step][:sample_n])
+    return reviewer.ask(
+        "下面是中文视频字幕的抽样（秒|文字）：\n" + sample +
+        "\n\n用 3 句话说明：视频讲什么、谁在讲、反复出现的专有名词（人名、机构、产品、"
+        "技术名）分别怎么写。只输出这三句，不要评论质量。", timeout=120).strip()
+
+
+def review_batch(batch, desc, reviewer):
+    """Ask for repairs on one run of consecutive cues. Returns raw suggestions."""
+    numbered = "\n".join(f"{r['n']}|{r['text']}" for r in batch)
+    out = reviewer.ask(
+        "视频内容与专有名词：\n" + desc + "\n\n"
+        "下面是这段视频的连续字幕，格式 序号|文字：\n" + numbered + "\n\n"
+        "这些文字来自语音识别，会有同音错字。请只报以下三类错误：\n"
+        "1. 同音或近音错字，改成正确写法（例如 在→再 时，只有确实讲不通才改）；\n"
+        "2. 专有名词写错，按上面给出的标准写法改正（如 Anthropic、Dario Amodei）；\n"
+        "3. 明显缺字、多字导致句子讲不通。\n"
+        "口语、重复、短句、语气词都不算错，不要润色、不要改语序、不要合并或拆分句子、"
+        "不要因为标点或风格报错。改写幅度不得超过原句的 40%（改几个字，不是重写）。\n"
+        "宁可少报也不要乱改；全部没问题就输出 []。\n"
+        '严格输出 JSON 数组 [{"n": 序号, "fix": 改好的整行, "why": 六个字内的理由}]。')
+    return [x for x in parse_list(out) if isinstance(x, dict)]
+
+
+def stage_review(rows, reviewer, batch=40, jobs=4):
+    """LLM repair pass: fix misheard words using the video's own vocabulary, then apply them."""
+    from concurrent.futures import ThreadPoolExecutor
+
     if not reviewer.on:
         log("E review: skipped (no LLM endpoint)")
-        return {"description": "", "remaining": []}
-    sample = "\n".join(f"{r['start']:.0f}|{r['text']}" for r in rows[:40])
-    desc = reviewer.ask("下面是一段中文视频的字幕片段：\n" + sample +
-                        "\n\n用 3 句话说明视频内容与结构。只输出这三句。", timeout=90).strip()
-    changed = [r for r in rows if r["status"] in ("merged", "audio2", "conflict", "audio?")]
-    if not changed:
-        return {"description": desc, "remaining": []}
-    out = reviewer.ask(
-        "视频主题：" + desc + "\n\n字幕：\n"
-        + "\n".join(f"{r['n']}|{r['text']}" for r in changed[:80])
-        + "\n\n只报确实错误、会让读者看不懂或误解的行：同音错字、专有名词写错、"
-          "缺字导致不成句。这是口语字幕，口语、重复、短句都不算错。\n"
-          "不要润色、不要改语序、不要改成书面语、不要因为标点或风格而报错。\n"
-          '严格输出 JSON 数组 [{"n": 序号, "issue": "问题", "fix": "最小改动"}]；'
-          "fix 只能替换个别词，必须保持原句结构与长度，不得增删分句。全部通过输出 []。")
-    remaining = [x for x in parse_list(out) if isinstance(x, dict)]
-    # structure guard: reject any suggestion that rewrites rather than repairs
-    kept = []
-    for x in remaining:
-        fix = str(x.get("fix", "")).strip()
-        if not fix:
-            kept.append(x)
-            continue
-        src = next((r["text"] for r in changed if str(r["n"]) == str(x.get("n"))), "")
-        ratio = len(fix) / max(1, len(src))
-        if 0.7 <= ratio <= 1.3 and sim(fix, src) >= 0.5:
-            kept.append(x)
-        else:
-            log(f"E review: dropped a structural rewrite at cue {x.get('n')}")
-    remaining = kept
-    log(f"E review: {len(remaining)} left")
-    return {"description": desc, "remaining": remaining}
+        return {"description": "", "applied": [], "remaining": []}
+    desc = describe(rows, reviewer)
+    batches = [rows[i:i + batch] for i in range(0, len(rows), batch)]
+    log(f"E review: {len(batches)} batches of {batch} cues")
+
+    def work(b):
+        try:
+            return review_batch(b, desc, reviewer), b
+        except Exception as e:  # a bad batch must not kill the run
+            log(f"E review: batch failed {type(e).__name__}")
+            return [], b
+
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        results = list(pool.map(work, batches))
+
+    by_n = {str(r["n"]): r for r in rows}
+    applied, dropped, remaining = [], 0, []
+    for suggestions, b in results:
+        for x in suggestions:
+            n = str(x.get("n"))
+            r = by_n.get(n)
+            fix = str(x.get("fix", "")).strip()
+            if not r:
+                continue
+            if not fix or fix == r["text"]:
+                continue
+            src = r["text"]
+            ratio = len(fix) / max(1, len(src))
+            # a repair touches a few characters; anything longer is a rewrite
+            if not (0.55 <= ratio <= 1.8 and sim(fix, src) >= 0.4):
+                dropped += 1
+                log(f"E review: dropped a rewrite at cue {n}")
+                continue
+            applied.append({"n": n, "before": src, "after": fix, "why": x.get("why", "")})
+            r["llm"] = True
+            r["text"] = fix
+            r["status"] = "llm" if r["status"] == "audio" else r["status"] + "+llm"
+    log(f"E review: applied {len(applied)}, dropped {dropped}, untouched {len(rows) - len(applied)}")
+    return {"description": desc, "applied": applied, "remaining": remaining}
 
 
 # ------------------------------------------------------------------ T
@@ -404,7 +441,7 @@ def emit(rows, review, outdir, video):
     json.dump({"video": video, "description": review["description"],
                "cues": [{k: r.get(k) for k in ("n", "start", "end", "text", "pinyin", "en",
                                                "asr", "asr2", "base", "status", "minp",
-                                               "ocr", "ocr_sc", "flag", "words")} for r in rows],
+                                               "ocr", "ocr_sc", "flag", "words", "llm")} for r in rows],
                "remaining": review["remaining"]},
               open(os.path.join(outdir, "transcript.json"), "w", encoding="utf-8"),
               ensure_ascii=False, indent=1)
@@ -416,11 +453,15 @@ def emit(rows, review, outdir, video):
              f"| cues | {len(rows)} |",
              f"| flagged | {sum(1 for r in rows if r['flag'])} |",
              f"| fixed by screen | {count('merged')} |",
-             f"| re-heard by {DEFAULTS['asr2_model']} | {count('audio2') + count('merged')} |", "",
+             f"| re-heard by {DEFAULTS['asr2_model']} | {count('audio2') + count('merged')} |",
+             f"| fixed by reviewer | {len(review.get('applied', []))} |", "",
              "## Screen overruled audio", "", "| time | audio | final |", "|---|---|---|"]
     for r in rows:
         if r["status"] == "merged" and r["text"] != r["asr"]:
             lines.append(f"| {r['start']:.1f}s | {r['asr']} | {r['text']} |")
+    lines += ["", "## Reviewer repairs", "", "| cue | before | after | why |", "|---|---|---|---|"]
+    fixes = review.get("applied", [])
+    lines += [f"| {x['n']} | {x['before']} | {x['after']} | {x['why']} |" for x in fixes] or ["| - | - | - | - |"]
     lines += ["", "## Still questionable", ""]
     rem = [f"- {x.get('n')}: {x.get('issue', '')}" for x in review["remaining"]]
     lines += rem or ["- none"]
@@ -439,6 +480,7 @@ def main():
     ap.add_argument("--max-ocr", type=int, default=DEFAULTS["max_ocr"])
     ap.add_argument("--chunk", type=int, default=300, help="ASR chunk length in seconds")
     ap.add_argument("--jobs", type=int, default=2, help="chunks transcribed in parallel")
+    ap.add_argument("--review-jobs", type=int, default=4, help="parallel reviewer batches")
     ap.add_argument("--max-reread", type=int, default=60,
                     help="cap on cues re-heard with the medium model")
     ap.add_argument("--no-second-pass", action="store_true", help="skip whisper medium re-hear")
@@ -476,7 +518,7 @@ def main():
         reviewer.on = False
     if args.triple:
         stage_triple(rows, reviewer)
-    emit(rows, stage_review(rows, reviewer), args.out, VIDEO)
+    emit(rows, stage_review(rows, reviewer, jobs=args.review_jobs), args.out, VIDEO)
 
 
 if __name__ == "__main__":
